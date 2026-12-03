@@ -120,7 +120,8 @@ function main() {
   }
 
   const plan = planSync(ROOT, target)
-  const changes = plan.added.length + plan.modified.length + plan.removed.length
+  const files = [...plan.added, ...plan.modified, ...plan.removed]
+  const changes = files.length
   for (const file of plan.added) console.log(`+ ${file}`)
   for (const file of plan.modified) console.log(`~ ${file}`)
   for (const file of plan.removed) console.log(`- ${file}`)
@@ -135,6 +136,13 @@ function main() {
     return 0
   }
 
+  const conflicts = targetConflicts(target, files)
+  if (conflicts.length > 0) {
+    console.error('Sync would overwrite target changes:')
+    for (const file of conflicts) console.error(`  ${file}`)
+    return 1
+  }
+
   for (const file of [...plan.added, ...plan.modified]) {
     const to = path.join(target, file)
     mkdirSync(path.dirname(to), { recursive: true })
@@ -143,9 +151,42 @@ function main() {
   for (const file of plan.removed) {
     rmSync(path.join(target, file), { force: true })
   }
-  stage(target, [...plan.added, ...plan.modified, ...plan.removed])
+  stage(target, files)
   console.log(`Synced into ${target}. Review the staged diff, then commit there.`)
   return 0
+}
+
+function targetConflicts(target, files) {
+  const status = execFileSync(
+    'git',
+    [
+      '-C',
+      target,
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--no-renames',
+      '--untracked-files=all',
+      '--ignored=matching',
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  )
+  const key = (file) =>
+    process.platform === 'win32' ? file.toLowerCase() : file
+  const changed = new Set(
+    status
+      .split('\0')
+      .filter(Boolean)
+      .map((entry) => key(entry.slice(3).replace(/\/$/, ''))),
+  )
+  return files.filter((file) => {
+    let candidate = key(file)
+    while (candidate !== '.') {
+      if (changed.has(candidate)) return true
+      candidate = path.posix.dirname(candidate)
+    }
+    return false
+  })
 }
 
 /**
