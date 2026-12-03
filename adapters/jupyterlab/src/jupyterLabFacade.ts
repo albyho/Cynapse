@@ -4,6 +4,7 @@ import { CodeCell, type Cell } from '@jupyterlab/cells'
 import type { IDocumentManager } from '@jupyterlab/docmanager'
 import type { IFileBrowserFactory } from '@jupyterlab/filebrowser'
 import {
+  KernelError,
   NotebookActions,
   type INotebookTracker,
   type Notebook,
@@ -513,6 +514,7 @@ export class JupyterLabNotebookFacade
     throwIfAborted(signal)
 
     const deadline = Date.now() + timeoutMs
+    let result: CellExecution = { outputs: [], text: '' }
     for (const cell of cells) {
       throwIfAborted(signal)
       const remaining = deadline - Date.now()
@@ -522,24 +524,62 @@ export class JupyterLabNotebookFacade
           `The Cell range did not finish within ${timeoutMs} ms`,
         )
       }
-      const execution = NotebookActions.runCells(
-        panel.content,
-        [cell],
-        panel.sessionContext,
-      )
-      await this.awaitExecution(panel, execution, remaining, signal)
+      let kernelError: KernelError | undefined
+      const recordError = (
+        _: unknown,
+        event: { notebook: Notebook; cell: Cell; error?: KernelError | null },
+      ) => {
+        if (
+          event.notebook === panel.content &&
+          event.cell === cell &&
+          event.error instanceof KernelError
+        ) {
+          kernelError = event.error
+        }
+      }
+      NotebookActions.executed.connect(recordError)
+      try {
+        const execution = NotebookActions.runCells(
+          panel.content,
+          [cell],
+          panel.sessionContext,
+        )
+        const executed = await this.awaitExecution(
+          panel,
+          execution,
+          remaining,
+          signal,
+        )
+        if (!executed && !kernelError) {
+          throw new JupyterLabFacadeError(
+            'cell_execution_failed',
+            `Cell ${cell.model.id} did not execute`,
+          )
+        }
+      } finally {
+        NotebookActions.executed.disconnect(recordError)
+      }
       await this.awaitKernelIdle(panel, remaining, signal)
 
       if (!(cell instanceof CodeCell)) {
         continue
       }
-      const summary = summarizeCodeCell(cell)
+      result = summarizeCodeCell(cell)
+      if (kernelError && !result.error) {
+        result.error = {
+          ename: kernelError.errorName.slice(0, MAX_CELL_ERROR_CHARS),
+          evalue: kernelError.errorValue.slice(0, MAX_CELL_ERROR_CHARS),
+          traceback: kernelError.traceback
+            .slice(-MAX_CELL_TRACEBACK_LINES)
+            .map((line) => line.slice(0, MAX_CELL_ERROR_CHARS)),
+        }
+      }
       const isTarget =
         toCellId === null
           ? cell === cells[cells.length - 1]
           : cell.model.id === toCellId
-      if (!isTarget && summary.error) {
-        const failure = `${summary.error.ename}: ${summary.error.evalue}`
+      if (!isTarget && result.error) {
+        const failure = `${result.error.ename}: ${result.error.evalue}`
         throw new JupyterLabFacadeError(
           'cell_execution_failed',
           `Cell ${cell.model.id} failed before ${toCellId ?? 'the last Cell'}: ${failure}`,
@@ -548,11 +588,10 @@ export class JupyterLabNotebookFacade
     }
 
     const executed = cells[cells.length - 1]
-    if (!(executed instanceof CodeCell)) {
-      return { outputs: [], text: '' }
+    if (executed instanceof CodeCell) {
+      await this.revealExecutionResult(panel, executed, signal)
     }
-    await this.revealExecutionResult(panel, executed, signal)
-    return summarizeCodeCell(executed)
+    return result
   }
 
   /** Show progress only when execution is slow enough to feel stalled. */
