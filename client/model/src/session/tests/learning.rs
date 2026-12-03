@@ -409,6 +409,116 @@ fn advances_to_the_next_unit_after_a_unit_completes() {
 }
 
 #[test]
+fn stop_cancels_preflight_before_preparing_the_unit() {
+    use cynapse_client_core::{Envelope, MessageType};
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let test_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let package = write_start_environment_course(directory.path());
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let service = SessionService::new_at(events, directory.path().join("state.db")).unwrap();
+    let state = futures::executor::block_on(service.open_course(package.clone())).unwrap();
+    let unit_path = state.selected_unit.unwrap().path;
+
+    test_runtime.block_on(async {
+        let (mut socket, discovery) =
+            connect_fake_adapter(&directory.path().join("runtime.json")).await;
+        socket
+            .send(Message::Text(
+                Envelope::hello(discovery.token).to_json().unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        wait_for_connection(&mut receiver, true).await;
+        let starter = service.clone();
+        let (finished, start) = tokio::sync::oneshot::channel();
+        let start_thread = std::thread::spawn(move || {
+            let result = futures::executor::block_on(
+                starter.begin_learning(LearningMode::ByStep, &unit_path),
+            );
+            let _ = finished.send(result);
+        });
+        let preflight = timeout(Duration::from_secs(2), async {
+            loop {
+                let Message::Text(message) = socket.next().await.unwrap().unwrap() else {
+                    continue;
+                };
+                let envelope = Envelope::parse(message.as_str()).unwrap();
+                match envelope.payload["type"].as_str() {
+                    Some("TerminalEnsure") => {
+                        let ack = Envelope {
+                            v: envelope.v,
+                            id: envelope.id,
+                            kind: MessageType::Ack,
+                            unit_path: None,
+                            payload: serde_json::json!({"status":"done"}),
+                        };
+                        socket
+                            .send(Message::Text(ack.to_json().unwrap().into()))
+                            .await
+                            .unwrap();
+                    }
+                    Some("TerminalCommand") => break envelope,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("preflight command");
+        let (cancelled, cancel) = tokio::sync::oneshot::channel();
+        let adapter = tokio::spawn(async move {
+            let mut cancelled = Some(cancelled);
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(message) = frame else {
+                    continue;
+                };
+                let envelope = Envelope::parse(message.as_str()).unwrap();
+                if envelope.kind == MessageType::Cancel {
+                    assert_eq!(envelope.payload["target_id"], preflight.id);
+                    cancelled.take().unwrap().send(()).unwrap();
+                } else if envelope.kind == MessageType::WorkspaceReset {
+                    let ack = Envelope {
+                        v: envelope.v,
+                        id: envelope.id,
+                        kind: MessageType::Ack,
+                        unit_path: None,
+                        payload: serde_json::json!({"status":"done"}),
+                    };
+                    socket
+                        .send(Message::Text(ack.to_json().unwrap().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        service.stop_learning().await.unwrap();
+        timeout(Duration::from_secs(2), cancel)
+            .await
+            .expect("Stop must cancel the pending preflight")
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(2), start)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        start_thread.join().unwrap();
+        adapter.abort();
+        assert!(!package.join("workspace/ch/main/seed.txt").exists());
+        assert!(!matches!(
+            service.playback_state().unwrap(),
+            PlaybackState::Playing { .. }
+        ));
+    });
+}
+
+#[test]
 fn start_preflight_failure_happens_before_seed_copy() {
     let test_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

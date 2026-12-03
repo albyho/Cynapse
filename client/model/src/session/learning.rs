@@ -26,15 +26,20 @@ impl SessionService {
         }
         self.wait_for_connection_or_cancel(unit_path, ticket)
             .await?;
-        let report = self
-            .server_commands()?
-            .check_environment(
+        let commands = self.server_commands()?;
+        let report = tokio::select! {
+            biased;
+            _ = self.inner.transitions.wait_for_transition_end(ticket) => {
+                let _ = commands.cancel_pending_one_off(CancelReason::UserStop);
+                return Err(t("error.learning_start_cancelled"));
+            }
+            report = commands.check_environment(
                 environment,
                 unit_path,
                 cynapse_client_core::server::ENVIRONMENT_CHECK_SESSION_KEY,
                 ".",
-            )
-            .await;
+            ) => report,
+        };
         if report.ok {
             return Ok(());
         }
@@ -85,7 +90,7 @@ impl SessionService {
                 ClientTransitionStage::PrepareEnvironment,
                 t("startup.step.environment"),
             );
-            self.prepare_jupyterlab(unit_path).await?;
+            self.prepare_jupyterlab(unit_path, &ticket).await?;
             self.ensure_protocol_adapter(unit_path, &ticket).await?;
             self.update_starting_stage(
                 ClientTransitionStage::ConnectAdapter,
@@ -111,26 +116,30 @@ impl SessionService {
                 ClientTransitionStage::PrepareWorkspace,
                 t("startup.step.workspace"),
             );
-            let (steps, resume, adapter, needs_adapter, state) = {
-                let mut session = self
-                    .inner
-                    .session
-                    .lock()
-                    .map_err(|_| t("error.course_session_unavailable"))?;
-                let state = session
-                    .start_unit(unit_path, true)
-                    .map_err(|error| error.to_string())?;
-                let adapters = session.required_adapters_for_unit(unit_path);
-                (
-                    session
-                        .try_playback_steps()
-                        .map_err(|error| error.to_string())?,
-                    session.playback_resume(),
-                    adapters.first().copied().unwrap_or(AdapterId::Vscode),
-                    !adapters.is_empty(),
-                    state,
-                )
-            };
+            let (steps, resume, adapter, needs_adapter, state) = self
+                .inner
+                .transitions
+                .commit_transition(&ticket, || {
+                    let mut session = self
+                        .inner
+                        .session
+                        .lock()
+                        .map_err(|_| t("error.course_session_unavailable"))?;
+                    let state = session
+                        .start_unit(unit_path, true)
+                        .map_err(|error| error.to_string())?;
+                    let adapters = session.required_adapters_for_unit(unit_path);
+                    Ok((
+                        session
+                            .try_playback_steps()
+                            .map_err(|error| error.to_string())?,
+                        session.playback_resume(),
+                        adapters.first().copied().unwrap_or(AdapterId::Vscode),
+                        !adapters.is_empty(),
+                        state,
+                    ))
+                })
+                .map_err(transition_commit_error)?;
             let _ = self.inner.events.send(ClientEvent::Course(Arc::new(state)));
 
             // The server and its Adapter connection survive the Start. Wait for
@@ -170,17 +179,19 @@ impl SessionService {
                 }
                 commands
             };
-            commands
-                .set_skip_unit_final_wait(mode == LearningMode::ByStep)
-                .map_err(|error| error.to_string())?;
-            if !self.inner.transitions.transition_is_current(&ticket) {
-                return Err(t("error.learning_start_cancelled"));
-            }
             self.update_starting_stage(
                 ClientTransitionStage::StartPlayback,
                 t("startup.step.playback"),
             );
-            commands.play().map_err(|error| error.to_string())?;
+            self.inner
+                .transitions
+                .commit_transition(&ticket, || {
+                    commands
+                        .set_skip_unit_final_wait(mode == LearningMode::ByStep)
+                        .map_err(|error| error.to_string())?;
+                    commands.play().map_err(|error| error.to_string())
+                })
+                .map_err(transition_commit_error)?;
             Ok::<_, String>(())
         }
         .await;
@@ -197,7 +208,6 @@ impl SessionService {
             .lock()
             .ok()
             .and_then(|session| session.current_unit_workspace_relative_path());
-        let _guard = self.inner._runtime.enter();
         let result = self.interrupt_playback(CancelReason::UserStop).await;
         if result.is_ok()
             && let Some(path) = unit_path
@@ -299,7 +309,8 @@ impl SessionService {
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| t("error.no_next_unit"))?
             };
-            self.prepare_jupyterlab(&plan.location.path).await?;
+            self.prepare_jupyterlab(&plan.location.path, &ticket)
+                .await?;
             self.ensure_protocol_adapter(&plan.location.path, &ticket)
                 .await?;
             check_adapter_readiness(&plan.adapters, &self.connection_state())?;

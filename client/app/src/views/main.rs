@@ -76,6 +76,7 @@ impl MainView {
                 stop_pending,
                 reset_label,
                 startup_visible,
+                startup_stoppable,
                 startup_steps,
                 startup_active_step,
             ) = {
@@ -94,6 +95,7 @@ impl MainView {
                     view_model.stop_pending(),
                     view_model.transition_label(),
                     startup_visible,
+                    startup_visible && view_model.stop_control_enabled(),
                     startup_steps,
                     startup_active_step,
                 )
@@ -118,6 +120,7 @@ impl MainView {
                         steps: startup_steps,
                         active_step: startup_active_step,
                         hint: Some(t("startup.first_run")),
+                        cancel_label: startup_stoppable.then(|| t("playback.stop")),
                         ..Default::default()
                     },
                 )
@@ -173,8 +176,14 @@ impl MainView {
         let busy_overlay_subscription =
             cx.subscribe(&busy_overlay, |this, _, event: &BusyOverlayEvent, cx| {
                 if matches!(event, BusyOverlayEvent::Cancel) {
-                    this.view_model
-                        .update(cx, |view_model, cx| view_model.cancel_course_import(cx));
+                    this.view_model.update(cx, |view_model, cx| {
+                        if view_model.course_import_view().is_some() {
+                            view_model.cancel_course_import(cx);
+                        } else if view_model.startup_visible() && view_model.stop_control_enabled()
+                        {
+                            view_model.stop_learning(cx);
+                        }
+                    });
                 }
             });
         let appearance_subscription = cx.observe_window_appearance(window, |this, _, cx| {

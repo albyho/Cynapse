@@ -441,6 +441,46 @@ fn finished_challenges_hide_the_action_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn startup_overlay_can_stop_learning(cx: &mut TestAppContext) {
+    use cynapse_client_core::{
+        ClientTransitionKind, ClientTransitionPhase, ClientTransitionStage, ClientTransitionView,
+    };
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-data/multi-unit-demo");
+    let (window, model, _directory) = open_test_window_parts_after(
+        cx,
+        package,
+        |_, _| {},
+        |model| {
+            adapter_connected(model);
+            model
+                .start_learning(LearningMode::ByStep, "ch_units/first_unit")
+                .unwrap();
+            model.apply(ClientEvent::Transition(Some(ClientTransitionView {
+                id: "start".into(),
+                kind: ClientTransitionKind::Starting,
+                phase: ClientTransitionPhase::Running,
+                cancellable: true,
+                stage: Some(ClientTransitionStage::CheckEnvironment),
+                message: None,
+            })));
+        },
+    );
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        model.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("busy-overlay-cancel").visible());
+        window.click("busy-overlay-cancel", cx);
+    })
+    .expect("main window");
+    cx.run_until_parked();
+    cx.update(|cx| assert!(!model.read(cx).is_learning()));
+}
+
+#[gpui_kit::test]
 fn startup_overlay_checks_environment_before_marking_workspace_ready(cx: &mut TestAppContext) {
     use cynapse_client_core::{
         ClientTransitionKind, ClientTransitionPhase, ClientTransitionStage, ClientTransitionView,

@@ -5,7 +5,11 @@ use super::*;
 impl SessionService {
     /// Starts or reuses the one JupyterLab server for the Active Course, opens
     /// the browser with its per-launch token, and waits for the extension.
-    pub(super) async fn prepare_jupyterlab(&self, unit_path: &str) -> Result<(), String> {
+    pub(super) async fn prepare_jupyterlab(
+        &self,
+        unit_path: &str,
+        ticket: &ClientTransitionTicket,
+    ) -> Result<(), String> {
         let required = {
             let session = self
                 .inner
@@ -60,16 +64,26 @@ impl SessionService {
         // JupyterLab URL on every Start creates a new tab and makes the
         // previous tab inactive.
         if open_browser {
-            let _ = self.inner.events.send(ClientEvent::OpenUrl(url));
+            self.inner
+                .transitions
+                .commit_transition(ticket, || {
+                    let _ = self.inner.events.send(ClientEvent::OpenUrl(url));
+                    Ok(())
+                })
+                .map_err(transition_commit_error)?;
         }
         self.update_starting_stage(
             ClientTransitionStage::ConnectAdapter,
             t("startup.step.connection"),
         );
-        if !self
-            .wait_for_server_connection(self.inner.jupyterlab_handshake_timeout)
-            .await
-        {
+        let connected = tokio::select! {
+            biased;
+            _ = self.inner.transitions.wait_for_transition_end(ticket) => {
+                return Err(t("error.learning_start_cancelled"));
+            }
+            connected = self.wait_for_server_connection(self.inner.jupyterlab_handshake_timeout) => connected,
+        };
+        if !connected {
             return Err(t_with(
                 "error.jupyterlab_extension_timeout",
                 &[(
