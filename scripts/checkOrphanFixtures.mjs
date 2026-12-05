@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { isMain } from './isMain.mjs'
 
 const FIXTURE_ROOTS = ['course/test-data', 'client/test-data', 'protocol/test-data']
 const DYNAMIC_FIXTURE_ROOTS = new Set(['protocol/test-data'])
-const REFERENCE_ROOTS = [
+const REFERENCE_PATHS = [
   'adapters',
   'client',
   'course',
@@ -12,8 +13,6 @@ const REFERENCE_ROOTS = [
   'protocol',
   'scripts',
   'tools',
-]
-const REFERENCE_FILES = [
   'AGENTS.md',
   'GLOSSARY.md',
   'package.json',
@@ -32,41 +31,6 @@ const TEXT_EXTENSIONS = new Set([
   '.yml',
   '.yaml',
 ])
-const SKIPPED_DIRECTORIES = new Set([
-  '.git',
-  '.vscode-test',
-  'node_modules',
-  'out',
-  'target',
-])
-
-function walk(directory, visit) {
-  let entries
-  try {
-    entries = readdirSync(directory, { withFileTypes: true })
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return
-    }
-    throw error
-  }
-  for (const entry of entries) {
-    const file = path.join(directory, entry.name)
-    if (entry.isDirectory()) {
-      if (!SKIPPED_DIRECTORIES.has(entry.name)) {
-        walk(file, visit)
-      }
-    } else if (TEXT_EXTENSIONS.has(path.extname(entry.name))) {
-      visit(file)
-    }
-  }
-}
-
-function isInside(root, file, directory) {
-  const relative = path.relative(path.join(root, directory), file)
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
-}
-
 export function listFixtureEntries(root) {
   const entries = []
   for (const fixtureRoot of FIXTURE_ROOTS) {
@@ -93,17 +57,16 @@ export function listFixtureEntries(root) {
 }
 
 export function findOrphanFixtures(root) {
+  const tracked = execFileSync(
+    'git',
+    ['ls-files', '--deduplicate', '-z', '--', ...REFERENCE_PATHS],
+    { cwd: root, encoding: 'utf8' },
+  ).split('\0')
   const references = []
-  for (const directory of REFERENCE_ROOTS) {
-    walk(path.join(root, directory), (file) => {
-      // Fixture contents cannot prove that the fixture itself is used.
-      if (FIXTURE_ROOTS.some((fixtureRoot) => isInside(root, file, fixtureRoot))) {
-        return
-      }
-      references.push(readFileSync(file, 'utf8'))
-    })
-  }
-  for (const file of REFERENCE_FILES) {
+  for (const file of tracked) {
+    if (!TEXT_EXTENSIONS.has(path.extname(file))) continue
+    // Fixture contents cannot prove that the fixture itself is used.
+    if (FIXTURE_ROOTS.some((root) => file.startsWith(`${root}/`))) continue
     try {
       references.push(readFileSync(path.join(root, file), 'utf8'))
     } catch (error) {
